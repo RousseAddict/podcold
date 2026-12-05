@@ -112,40 +112,43 @@ class UpNextManager {
         FeedParser.parseIfChanged(feedUrl: podcast.feedUrl, podcastTitle: podcast.title,
                                   validators: validators) { [weak self] check in
             guard let self = self else { return }
-            let episodes: [Episode]
-            let kept: FeedValidators
             switch check {
             case .episodes(let parsed, let received):
-                episodes = parsed
-                kept = received
                 // This batch already paid for the download and the parse, so hand the
                 // full list to EpisodeListCache too — opening the podcast afterwards is
                 // then free.
                 EpisodeListCache.store(feedUrl: podcast.feedUrl, episodes: parsed)
+                self.finish(podcast, episodes: parsed, validators: received)
             case .unchanged:
                 // Nothing new on the server — pick again from the page cached last time,
-                // since the played set or the window may have moved since.
-                episodes = EpisodeListCache.cached(feedUrl: podcast.feedUrl)
-                kept = validators
+                // since the played set or the window may have moved since. Read off the
+                // main thread; `refreshing` stays true meanwhile, so neither resume()
+                // nor refreshStale() can start another feed before this one finishes.
+                EpisodeListCache.cachedInBackground(feedUrl: podcast.feedUrl) { [weak self] cached in
+                    self?.finish(podcast, episodes: cached, validators: validators)
+                }
             case .failed:
-                episodes = []
-                kept = validators
+                self.finish(podcast, episodes: [], validators: validators)
             }
-            // Empty means the fetch failed — offline, timed out, or a captive portal's
-            // HTML page — not that the podcast has nothing new. Keep the card.
-            guard !episodes.isEmpty else {
-                LatestEpisodeCache.deferRetry(feedUrl: podcast.feedUrl)
-                self.processNext()
-                return
-            }
-            // Feed order is newest-first, so the window is simply the head of the list.
-            let played = Episode.playedGuids()
-            let qualifying = episodes.prefix(UpNextManager.maxNewEpisodes).first {
-                !self.inProgressGuids.contains($0.guid) && !played.contains($0.guid)
-            }
-            LatestEpisodeCache.store(feedUrl: podcast.feedUrl, episode: qualifying, validators: kept)
-            self.onUpdate?()
-            self.processNext()
         }
+    }
+
+    // Records one feed's result and moves the batch on. Main thread.
+    private func finish(_ podcast: Podcast, episodes: [Episode], validators kept: FeedValidators) {
+        // Empty means the fetch failed — offline, timed out, or a captive portal's
+        // HTML page — not that the podcast has nothing new. Keep the card.
+        guard !episodes.isEmpty else {
+            LatestEpisodeCache.deferRetry(feedUrl: podcast.feedUrl)
+            processNext()
+            return
+        }
+        // Feed order is newest-first, so the window is simply the head of the list.
+        let played = Episode.playedGuids()
+        let qualifying = episodes.prefix(UpNextManager.maxNewEpisodes).first {
+            !self.inProgressGuids.contains($0.guid) && !played.contains($0.guid)
+        }
+        LatestEpisodeCache.store(feedUrl: podcast.feedUrl, episode: qualifying, validators: kept)
+        onUpdate?()
+        processNext()
     }
 }

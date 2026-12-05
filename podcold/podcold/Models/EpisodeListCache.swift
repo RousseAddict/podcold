@@ -39,6 +39,18 @@ class EpisodeListCache {
         return arr.map { Episode.from(dict: $0) }
     }
 
+    // The same read as cached(), off the main thread, for the New Episodes batch:
+    // every unchanged feed (304) re-reads its list, and on a 4S that parse took
+    // 5-20 ms, about once a second for a whole batch, under a scrolling finger.
+    // Running on the write queue also orders it after any store() still pending.
+    // The completion runs on the main queue.
+    static func cachedInBackground(feedUrl: String, completion: @escaping ([Episode]) -> Void) {
+        writeQueue.async {
+            let episodes = cached(feedUrl: feedUrl)
+            DispatchQueue.main.async { completion(episodes) }
+        }
+    }
+
     // Whether a parsed first page is on disk — iOS can purge Caches at any time.
     static func exists(feedUrl: String) -> Bool {
         return FileManager.default.fileExists(atPath: path(for: feedUrl))
