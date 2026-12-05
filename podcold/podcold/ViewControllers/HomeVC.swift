@@ -1,6 +1,6 @@
 import UIKit
 
-class HomeVC: UIViewController {
+class HomeVC: UIViewController, UIScrollViewDelegate {
     private var scrollView: UIScrollView!
     // Each section is built into its own container, so a change to one rebuilds only
     // that one, and stacking them is three frame assignments. A New Episodes result
@@ -19,11 +19,20 @@ class HomeVC: UIViewController {
     private var rebuildScheduled = false
     private var builtSyncing = false
     private weak var newEpisodesHeader: UILabel?
-    private weak var newEpisodesStrip: UIScrollView?
+    private weak var newEpisodesStrip: CardStrip?
     private weak var syncTag: UIView?
     private weak var syncCountLabel: UILabel?
+    // Grid covers not requested yet. Each waits until its cell comes within a screen
+    // of the visible area (loadNearbyGridArt). Requesting all of them up front queued
+    // ~150 mostly off-screen covers for a large library, on the serial decode queue
+    // and image lane, ahead of the thumbnails in the strips.
+    private var pendingGridArt: [(view: AsyncImageView, url: String)] = []
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        // UIScrollView's delegate is assign, not weak, before iOS 9.
+        scrollView?.delegate = nil
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -40,6 +49,7 @@ class HomeVC: UIViewController {
         navigationItem.leftBarButtonItem = downloadsBtn
         scrollView = UIScrollView(frame: view.bounds)
         scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scrollView.delegate = self
         view.addSubview(scrollView)
         for section in [continueSection, newEpisodesSection, podcastsSection] {
             scrollView.addSubview(section)
@@ -164,7 +174,8 @@ class HomeVC: UIViewController {
     }
 
     private var isUserScrolling: Bool {
-        return [scrollView, newEpisodesStrip].contains {
+        let scrollers: [UIScrollView?] = [scrollView, newEpisodesStrip]
+        return scrollers.contains {
             guard let s = $0 else { return false }
             return s.isTracking || s.isDragging || s.isDecelerating
         }
@@ -183,6 +194,37 @@ class HomeVC: UIViewController {
             y += section.frame.height
         }
         scrollView.contentSize = CGSize(width: UIScreen.main.bounds.width, height: y + 80)
+        // The grid's position may have just moved, so cells may have come into range.
+        loadNearbyGridArt()
+    }
+
+    func scrollViewDidScroll(_ sv: UIScrollView) {
+        // Only the page reports here. The strips tile themselves in layoutSubviews.
+        guard sv === scrollView else { return }
+        loadNearbyGridArt()
+    }
+
+    // Requests artwork for grid cells within one screen above or below the visible
+    // area. A requested cover keeps its image, so each cell is requested at most once.
+    private func loadNearbyGridArt() {
+        guard !pendingGridArt.isEmpty, let sv = scrollView else { return }
+        let h = sv.bounds.height
+        guard h > 0 else { return }
+        let top    = sv.contentOffset.y - h
+        let bottom = sv.contentOffset.y + h * 2
+        let base   = podcastsSection.frame.minY
+        var stillPending: [(view: AsyncImageView, url: String)] = []
+        for item in pendingGridArt {
+            // The cell is the art's superview. Skip a cell that's no longer in the grid.
+            // buildPodcastsSection clears the list anyway, so this is only a safety net.
+            guard let cell = item.view.superview, cell.superview === podcastsSection else { continue }
+            if base + cell.frame.maxY > top && base + cell.frame.minY < bottom {
+                item.view.load(url: item.url)
+            } else {
+                stillPending.append(item)
+            }
+        }
+        pendingGridArt = stillPending
     }
 
     // Keeps the section's stacked position; stackSections() sets that.
@@ -196,17 +238,25 @@ class HomeVC: UIViewController {
         guard !recentEpisodes.isEmpty else { resize(continueSection, height: 0); return }
         let w = UIScreen.main.bounds.width
         continueSection.addSubview(sectionHeader("Continue Listening", y: 0, w: w))
-        let cards = recentEpisodes.enumerated().map { episodeCard($0.element, index: $0.offset) }
-        continueSection.addSubview(cardStrip(cards, y: 34, w: w))
-        resize(continueSection, height: 34 + 158 + 16)
+        // A fresh strip each time. There are at most 8 cards, and each one draws a
+        // progress bar that its key wouldn't capture.
+        let items = recentEpisodes
+        let strip = CardStrip(frame: CGRect(x: 0, y: 34, width: w, height: CardStrip.height))
+        strip.setCards(keys: items.map { $0.guid }, make: { [weak self] i in
+            self?.episodeCard(items[i], index: i) ?? UIView()
+        })
+        continueSection.addSubview(strip)
+        resize(continueSection, height: 34 + CardStrip.height + 16)
     }
 
     private func buildNewEpisodesSection() {
-        // A result landing mid-batch must not throw the user back to the first card.
-        let keptOffsetX = newEpisodesStrip?.contentOffset.x ?? 0
-        newEpisodesSection.subviews.forEach { $0.removeFromSuperview() }
+        // The strip survives rebuilds. Cards whose episode is still in the lane are kept
+        // and moved, not rebuilt, so a result landing mid-batch adds one card instead
+        // of redrawing the lane. The strip keeps its scroll position too: a result
+        // must not throw the user back to the first card.
+        let strip = newEpisodesStrip
+        for v in newEpisodesSection.subviews where v !== strip { v.removeFromSuperview() }
         newEpisodesHeader = nil
-        newEpisodesStrip  = nil
         syncTag           = nil
         syncCountLabel    = nil
 
@@ -214,41 +264,44 @@ class HomeVC: UIViewController {
         // cards yet — that first stretch, when the lane is still empty, is exactly
         // when the user has no other sign that anything is happening.
         builtSyncing = UpNextManager.shared.isSyncing
-        guard !upNext.isEmpty || builtSyncing else { resize(newEpisodesSection, height: 0); return }
+        guard !upNext.isEmpty || builtSyncing else {
+            dropNewEpisodesStrip()
+            resize(newEpisodesSection, height: 0)
+            return
+        }
         let w = UIScreen.main.bounds.width
         let header = sectionHeader("New Episodes", y: 0, w: w)
         newEpisodesSection.addSubview(header)
         newEpisodesHeader = header
         if builtSyncing { showSyncTag() }
-        guard !upNext.isEmpty else { resize(newEpisodesSection, height: 34); return }
+        guard !upNext.isEmpty else {
+            dropNewEpisodesStrip()
+            resize(newEpisodesSection, height: 34)
+            return
+        }
 
-        let cards = upNext.enumerated().map { upNextCard($0.element.1, podcast: $0.element.0, index: $0.offset) }
-        let strip = cardStrip(cards, y: 34, w: w)
-        let maxOffsetX = max(0, strip.contentSize.width - strip.bounds.width)
-        strip.contentOffset = CGPoint(x: min(keptOffsetX, maxOffsetX), y: 0)
-        newEpisodesSection.addSubview(strip)
-        newEpisodesStrip = strip
-        resize(newEpisodesSection, height: 34 + 158 + 16)
+        let items = upNext
+        let lane = strip ?? CardStrip(frame: CGRect(x: 0, y: 34, width: w, height: CardStrip.height))
+        lane.setCards(keys: items.map { upNextCardKey($0.1, podcast: $0.0) }, make: { [weak self] i in
+            self?.upNextCard(items[i].1, podcast: items[i].0, index: i) ?? UIView()
+        }, canReuse: { card in
+            // Only a card whose cover arrived. One still blank (failed, or still loading)
+            // is rebuilt and asks for its cover again, as every card used to on a rebuild.
+            card.subviews.contains { ($0 as? AsyncImageView)?.image != nil }
+        })
+        if lane.superview == nil { newEpisodesSection.addSubview(lane) }
+        newEpisodesStrip = lane
+        resize(newEpisodesSection, height: 34 + CardStrip.height + 16)
     }
 
-    // Horizontal strip of 120x150 cards — Continue Listening and New Episodes.
-    private func cardStrip(_ cards: [UIView], y: CGFloat, w: CGFloat) -> UIScrollView {
-        let stripH: CGFloat = 158
-        let strip = UIScrollView(frame: CGRect(x: 0, y: y, width: w, height: stripH))
-        strip.showsHorizontalScrollIndicator = false
-        strip.showsVerticalScrollIndicator   = false
-        var cx: CGFloat = 12
-        for card in cards {
-            card.frame = CGRect(x: cx, y: 4, width: 120, height: 150)
-            strip.addSubview(card)
-            cx += 130
-        }
-        strip.contentSize = CGSize(width: cx + 12, height: stripH)
-        return strip
+    private func dropNewEpisodesStrip() {
+        newEpisodesStrip?.removeFromSuperview()
+        newEpisodesStrip = nil
     }
 
     private func buildPodcastsSection() {
         podcastsSection.subviews.forEach { $0.removeFromSuperview() }
+        pendingGridArt = []
         let w = UIScreen.main.bounds.width
         podcastsSection.addSubview(sectionHeader("My Podcasts", y: 0, w: w))
         var y: CGFloat = 34
@@ -354,6 +407,21 @@ class HomeVC: UIViewController {
 
     // MARK: - Subview factories
 
+    // Strip cards: the card and every UIButton directly inside it carry the card's
+    // index as their tag (the actions read it). CardStrip re-tags a card it moves, so
+    // keep any new button a direct subview.
+
+    private func upNextArtUrl(_ episode: Episode, podcast: Podcast) -> String {
+        return episode.artworkUrl.isEmpty ? podcast.artworkUrl600 : episode.artworkUrl
+    }
+
+    // Everything an upNextCard shows. CardStrip keeps a card whose key is unchanged and
+    // never redraws it, so leaving something out here would leave a stale card.
+    private func upNextCardKey(_ episode: Episode, podcast: Podcast) -> String {
+        return [podcast.feedUrl, episode.guid, episode.title,
+                upNextArtUrl(episode, podcast: podcast)].joined(separator: "\u{1F}")
+    }
+
     private func sectionHeader(_ text: String, y: CGFloat, w: CGFloat) -> UILabel {
         let l = UILabel(frame: CGRect(x: 16, y: y, width: w - 32, height: 26))
         l.text = text.uppercased()
@@ -435,7 +503,7 @@ class HomeVC: UIViewController {
 
         let art = AsyncImageView(frame: CGRect(x: 0, y: 0, width: 120, height: 100))
         art.contentMode = .scaleAspectFill
-        let artUrl = episode.artworkUrl.isEmpty ? podcast.artworkUrl600 : episode.artworkUrl
+        let artUrl = upNextArtUrl(episode, podcast: podcast)
         if !artUrl.isEmpty { art.load(url: artUrl) }
         card.addSubview(art)
 
@@ -482,7 +550,8 @@ class HomeVC: UIViewController {
         art.layer.rasterizationScale = UIScreen.main.scale
         art.backgroundColor = UIColor(white: 0.15, alpha: 1)
         let url = podcast.artworkUrl600.isEmpty ? podcast.artworkUrl : podcast.artworkUrl600
-        if !url.isEmpty { art.load(url: url) }
+        // Requested by loadNearbyGridArt() once the cell is near the visible area.
+        if !url.isEmpty { pendingGridArt.append((view: art, url: url)) }
         cell.addSubview(art)
 
         let lbl = UILabel(frame: CGRect(x: 0, y: w + 4, width: w, height: 28))
@@ -593,5 +662,142 @@ class HomeVC: UIViewController {
 
     @objc private func openDownloads() {
         navigationController?.pushViewController(DownloadsVC(), animated: true)
+    }
+}
+
+// MARK: - CardStrip
+
+// The horizontal strip of 120×150 cards used by Continue Listening and New Episodes.
+// Above StripMath.buildAllUpTo cards, a card is built only when it first comes within
+// a screen of the visible area. With ~150 subscriptions, building them all up front
+// meant about 900 views and 150 artwork requests, queued ahead of whatever was on
+// screen. Smaller strips still build every card up front, as before. A built card is
+// never dropped while scrolling, as with the old strip, so scrolling back never
+// reloads a cover.
+//
+// Building runs in layoutSubviews, which UIScrollView calls on every offset change
+// (iOS 5+), so the strip needs no delegate.
+private final class CardStrip: UIScrollView {
+    static let height: CGFloat = 158
+
+    private var keys: [String] = []
+    private var makeCard: (Int) -> UIView = { _ in UIView() }
+    private var live: [Int: UIView] = [:]   // card index -> built card
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator   = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    // Replaces the cards. A built card whose key is still present is kept and moved to
+    // its new slot instead of being rebuilt, so the key must cover everything the card
+    // shows. Only cards that `canReuse` accepts are kept. The rest are rebuilt, so their
+    // artwork is requested again, as a full rebuild used to do. `make` builds card i on
+    // demand, possibly long after this call, so it must read a snapshot of the data,
+    // never live state.
+    func setCards(keys newKeys: [String], make: @escaping (Int) -> UIView,
+                  canReuse: (UIView) -> Bool = { _ in true }) {
+        var oldKeys: [Int: String] = [:]
+        for i in live.keys { oldKeys[i] = keys[i] }
+        var next: [Int: UIView] = [:]
+        var kept = Set<Int>()
+        // new index -> old index
+        for (newIndex, oldIndex) in StripMath.reuse(old: oldKeys, new: newKeys) {
+            guard let card = live[oldIndex], canReuse(card) else { continue }
+            place(card, at: newIndex)
+            next[newIndex] = card
+            kept.insert(oldIndex)
+        }
+        for (i, card) in live where !kept.contains(i) { card.removeFromSuperview() }
+
+        keys     = newKeys
+        makeCard = make
+        live     = next
+        contentSize = CGSize(width: StripMath.contentWidth(count: newKeys.count), height: CardStrip.height)
+        // A shorter list must not leave the strip scrolled past its new end.
+        let maxX = max(0, contentSize.width - bounds.width)
+        if contentOffset.x > maxX { contentOffset = CGPoint(x: maxX, y: 0) }
+        tile()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        tile()
+    }
+
+    // Builds the missing cards in StripMath.buildRange. Built cards stay.
+    private func tile() {
+        let w = bounds.width
+        guard !keys.isEmpty, w > 0,
+              let build = StripMath.buildRange(offsetX: contentOffset.x, width: w, count: keys.count)
+        else { return }
+        for i in build where live[i] == nil {
+            let card = makeCard(i)
+            place(card, at: i)
+            addSubview(card)
+            live[i] = card
+        }
+    }
+
+    // The actions read the index from the tag, so a moved card is re-tagged.
+    private func place(_ card: UIView, at i: Int) {
+        card.frame = CGRect(x: StripMath.cardX(i), y: 4, width: StripMath.cardW, height: 150)
+        card.tag = i
+        for case let button as UIButton in card.subviews { button.tag = i }
+    }
+}
+
+// Card geometry and the index logic behind CardStrip. It uses no UIKit, so it can
+// be compiled and tested on a Mac.
+private enum StripMath {
+    static let inset: CGFloat = 12
+    static let cardW: CGFloat = 120
+    static let step:  CGFloat = 130   // card + 10 pt gap
+
+    static func cardX(_ i: Int) -> CGFloat { return inset + step * CGFloat(i) }
+
+    // 12 + 130 per card + 12, the width the strip has always had.
+    static func contentWidth(count: Int) -> CGFloat { return inset * 2 + step * CGFloat(count) }
+
+    // Up to this many cards, all of them are built up front, as the strip always did.
+    // A typical library scrolls exactly as before, with no card built mid-scroll.
+    // Building on demand is for large libraries only.
+    static let buildAllUpTo = 30
+
+    // The cards that should exist with the strip scrolled to offsetX: all of them for
+    // a small list, otherwise those within one screen of the visible area.
+    static func buildRange(offsetX x: CGFloat, width w: CGFloat, count: Int) -> ClosedRange<Int>? {
+        if count > 0 && count <= buildAllUpTo { return 0...(count - 1) }
+        return indexRange(fromX: x - w, toX: x + 2 * w, count: count)
+    }
+
+    // Indices of the cards that overlap fromX..<toX, or nil when none do.
+    static func indexRange(fromX: CGFloat, toX: CGFloat, count: Int) -> ClosedRange<Int>? {
+        guard count > 0, fromX.isFinite, toX.isFinite, toX > fromX else { return nil }
+        // Card i covers cardX(i) ..< cardX(i) + cardW, so it overlaps when i > lo and i < hi.
+        let lo = (fromX - inset - cardW) / step
+        let hi = (toX - inset) / step
+        // Clamped before converting: Int(_:) traps on a value outside Int's range.
+        let first = Int(max(-1, min(CGFloat(count), floor(lo)))) + 1
+        let last  = Int(max(-1, min(CGFloat(count), ceil(hi)))) - 1
+        let a = max(0, first)
+        let b = min(count - 1, last)
+        return a <= b ? a...b : nil
+    }
+
+    // For each new index, the old index of a built card with the same key, if any.
+    // Each old card is used at most once, so a duplicated key gets one fresh card.
+    static func reuse(old: [Int: String], new: [String]) -> [Int: Int] {
+        var byKey: [String: [Int]] = [:]
+        for (i, key) in old.sorted(by: { $0.key < $1.key }) { byKey[key, default: []].append(i) }
+        var moves: [Int: Int] = [:]
+        for (j, key) in new.enumerated() {
+            guard var candidates = byKey[key], !candidates.isEmpty else { continue }
+            moves[j] = candidates.removeFirst()
+            byKey[key] = candidates
+        }
+        return moves
     }
 }
