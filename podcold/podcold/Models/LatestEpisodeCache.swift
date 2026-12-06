@@ -10,8 +10,35 @@ class LatestEpisodeCache {
     private static let staleInterval: TimeInterval = 45 * 60
     private static let failureRetryInterval: TimeInterval = 5 * 60
 
+    // The decoded store, kept in step with every write below. All callers are on the
+    // main thread. Each snapshot used to re-cast the whole plist into Swift
+    // dictionaries (~240 ms on a 4S with 150 podcasts), and the bridged keys it left
+    // made every lookup slow too. Now it is decoded, with native strings, once.
+    private static var memo: [String: [String: Any]]?
+
     private static func loadRaw() -> [String: [String: Any]] {
-        return file.read() as? [String: [String: Any]] ?? [:]
+        if let raw = memo { return raw }
+        let raw = decode(file.read())
+        memo = raw
+        return raw
+    }
+
+    // Same result as the old `as? [String: [String: Any]] ?? [:]`, strings made native:
+    // anything that is not a dictionary of dictionaries reads as empty.
+    private static func decode(_ value: Any?) -> [String: [String: Any]] {
+        guard let value = value,
+              let top = nativePlistValue(value) as? [String: Any] else { return [:] }
+        var raw: [String: [String: Any]] = [:]
+        for (feedUrl, entry) in top {
+            guard let entry = entry as? [String: Any] else { return [:] }
+            raw[feedUrl] = entry
+        }
+        return raw
+    }
+
+    private static func save(_ raw: [String: [String: Any]]) {
+        memo = raw
+        file.write(raw)
     }
 
     // Every entry from a single read. HomeVC looks up each subscription on
@@ -65,7 +92,7 @@ class LatestEpisodeCache {
         if !validators.etag.isEmpty         { entry["etag"] = validators.etag }
         if !validators.lastModified.isEmpty { entry["lastModified"] = validators.lastModified }
         raw[feedUrl] = entry
-        file.write(raw)
+        save(raw)
     }
 
     // A failed check says nothing about the feed, so it must not overwrite what the
@@ -79,19 +106,20 @@ class LatestEpisodeCache {
         var entry = raw[feedUrl] ?? [:]
         entry["checkedAt"] = Date().timeIntervalSince1970 - staleInterval + failureRetryInterval
         raw[feedUrl] = entry
-        file.write(raw)
+        save(raw)
     }
 
     // Forces every feed to be re-checked on the next refresh. Needed when the rule that
     // decides *which* episode qualifies changes — the stored entry is one already-chosen
     // episode, so nothing short of a re-parse can re-apply a new rule to it.
     static func clear() {
+        memo = nil
         file.write(nil)
     }
 
     static func remove(feedUrl: String) {
         var raw = loadRaw()
         raw.removeValue(forKey: feedUrl)
-        file.write(raw)
+        save(raw)
     }
 }
