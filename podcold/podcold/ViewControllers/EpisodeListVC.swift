@@ -394,13 +394,19 @@ class EpisodeListVC: UIViewController, UITableViewDataSource, UITableViewDelegat
     // a late `hasMore` still fires.
     func scrollViewDidScroll(_ scrollView: UIScrollView) { maybeLoadMore() }
 
+    // The tallest iPhone screen (4-inch). A first page (header + 20 rows of 72 pt +
+    // footer) is at least ~1,620 pt, which leaves ~660 pt below a 960 pt iPad list,
+    // so an iPad's full screen of lead loaded page 2 the moment a podcast opened.
+    // Every iPhone's list is at most this tall, so iPhones keep exactly one screen.
+    private static let maxLoadMoreLead: CGFloat = 568
+
     private func maybeLoadMore() {
         guard hasMore, !isLoadingMore, !loadMoreFailed, tableView.bounds.height > 0 else { return }
         let remaining = tableView.contentSize.height
             - tableView.contentOffset.y
             - tableView.bounds.height
-        // One screenful of lead time.
-        if remaining < tableView.bounds.height { loadMore() }
+        // One screenful of lead time, capped for the iPad.
+        if remaining < min(tableView.bounds.height, EpisodeListVC.maxLoadMoreLead) { loadMore() }
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
