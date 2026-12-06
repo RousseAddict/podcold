@@ -331,7 +331,9 @@ class CurlFetcher {
         if headerList != nil { curl_bridge_set_headers(h, headerList) }
         defer { curl_bridge_free_headers(headerList) }
 
-        let rc = curl_bridge_perform(h)
+        // curl only holds an unretained pointer to the box, so an optimized build
+        // must not be free to release it before the transfer ends.
+        let rc = withExtendedLifetime(box) { curl_bridge_perform(h) }
         // Stopping at the item limit surfaces as a write error, but everything up
         // to that point arrived intact — and it is all the caller asked for. The
         // aborted connection is closed rather than kept alive, which costs the
@@ -386,7 +388,9 @@ class CurlFetcher {
             curl_bridge_set_progress_fn(h, curlProgressCallback, boxPtr)
         }
 
-        let rc = curl_bridge_perform(h)
+        // curl only holds an unretained pointer to the box, so an optimized build
+        // must not be free to release it before the transfer ends.
+        let rc = withExtendedLifetime(box) { curl_bridge_perform(h) }
         fh.closeFile()
 
         func discardPart() -> Bool {

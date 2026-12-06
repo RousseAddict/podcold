@@ -103,6 +103,9 @@ class Episode: NSObject {
         return cached > 0 ? cached : Episode.parseDuration(duration)
     }
 
+    // Kept unoptimized: with -O the 5.6 compiler turns Double(String) into
+    // Double(Substring), which the iOS 6 (Swift 5.1.5) runtime does not have.
+    @_optimize(none)
     static func parseDuration(_ s: String) -> Double {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return 0 }
